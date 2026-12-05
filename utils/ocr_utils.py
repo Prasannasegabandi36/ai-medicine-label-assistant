@@ -6,13 +6,33 @@ import re
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 
-def read_package(data):
+def open_package_photo(data):
+    with Image.open(BytesIO(data)) as original:
+        if original.width * original.height > 24_000_000:
+            raise ValueError("Crop the photo around the package and try again.")
+        return ImageOps.exif_transpose(original).convert("RGB")
+
+
+def original_box(rect, preview_size, original_size):
+    """Map a selection on the preview to the same area on the upright original."""
+    pw, ph = preview_size
+    ow, oh = original_size
+    left = max(0, min(ow, round(rect["left"] * ow / pw)))
+    top = max(0, min(oh, round(rect["top"] * oh / ph)))
+    right = max(0, min(ow, round((rect["left"] + rect["width"]) * ow / pw)))
+    bottom = max(0, min(oh, round((rect["top"] + rect["height"]) * oh / ph)))
+    return left, top, right, bottom
+
+
+def read_package(data, box=None):
     import pytesseract
     try:
-        with Image.open(BytesIO(data)) as original:
-            if original.width * original.height > 24_000_000:
-                return "", "", "Crop the photo around the package and try again."
-            image = ImageOps.exif_transpose(original).convert("RGB")
+        image = open_package_photo(data)
+        if box is not None:
+            left, top, right, bottom = box
+            if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
+                return "", "", "Select the printed area and try again."
+            image = image.crop(box)
         image.thumbnail((2400, 2400))
         words = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT, timeout=15)
     except (UnidentifiedImageError, OSError, RuntimeError, ValueError, Image.DecompressionBombError):
@@ -26,7 +46,7 @@ def read_package(data):
     reliable = [" ".join(t for t, _ in row) for row in lines.values() if min(c for _, c in row) >= 80]
     # Only prefill a printed identifier. Ordinary package text need not be a drug name.
     match = re.search(r"\b(?:NDC\s*[:#-]?\s*)?(\d{4,5}-\d{3,4}(?:-\d{1,2})?)\b", "\n".join(reliable), re.I)
-    hint = "" if match else "Check the printed name, strength and form. Retake the photo if any are unclear."
+    hint = ""
     if not reliable:
-        hint = "The text is unclear. Retake the photo in good light or type the details from the package."
+        hint = "The text is unclear. Select the area around the printed name and strength. Retake the photo or type the details if needed."
     return text, match.group(1) if match else "", hint

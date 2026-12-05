@@ -2,7 +2,6 @@ from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
-from io import BytesIO
 
 import pandas as pd
 import requests
@@ -12,7 +11,7 @@ from PIL import Image, UnidentifiedImageError
 from review_dashboard import HERO, STYLE, label_text, practice_image, product_card, warning_card
 from utils.ai_summary import select_use_excerpt
 from utils.drug_api import MISSING, fetch_label, search_products
-from utils.ocr_utils import read_package
+from utils.ocr_utils import open_package_photo, original_box, read_package
 from utils.report import create_text_report
 
 st.set_page_config(page_title="AI Medicine Label Assistant", page_icon="💊", layout="centered")
@@ -70,36 +69,54 @@ def scan_image():
         file = st.file_uploader("Upload a photo of the package", type=["jpg", "jpeg", "png"],
                                 help="Include the medicine name, strength, form and any printed product code.")
     data = file.getvalue() if file else None
-    set_input(("scan", capture, sha256(data).hexdigest() if data else None))
+    photo_id = sha256(data).hexdigest() if data else None
+    identity = ("scan", capture, photo_id)
     if not data:
+        set_input(identity)
         st.caption("Use a well-lit photo with the name and strength in focus.")
         return False
     if len(data) > 12_000_000:
+        set_input(identity)
         st.warning("Choose a photo smaller than 12 MB, or crop it around the package.")
         return False
-    if capture == "Upload photo":
-        try:
-            with Image.open(BytesIO(data)) as im:
-                if im.width * im.height > 24_000_000:
-                    st.warning("Crop this photo around the package and upload it again.")
-                    return False
-                im.verify()
-            st.image(data, caption="Your package", width=340)
-        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
-            st.warning("This image could not be opened. Upload a JPG or PNG, or choose Type a name.")
-            return False
+    try:
+        preview = open_package_photo(data)
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        set_input(identity)
+        st.warning("Could not open this photo. Try a smaller JPG or PNG, or choose Type a name.")
+        return False
+
+    size = preview.size
+    preview.thumbnail((640, 640))
+    box = None
+    if st.checkbox("Select the label area", key=f"crop_{capture}_{photo_id}"):
+        from streamlit_cropper import st_cropper
+
+        st.caption("Move the box over the printed name and strength. Drag its corners to fit both lines.")
+        rect = st_cropper(preview, return_type="box", box_color="#17674f", should_resize_image=False,
+                          key=f"label_box_{capture}_{photo_id}")
+        box = original_box(rect, preview.size, size)
+    elif capture == "Upload photo":
+        st.image(preview, caption="Your package", width=min(340, preview.width))
+
+    set_input((*identity, box))
+    if box is not None and (box[2] <= box[0] or box[3] <= box[1]):
+        st.info("Enlarge the box to include the printed name and strength.")
+        return False
     if "scan_result" not in state:
         if st.button("Read package text", type="primary"):
             with st.spinner("Reading the print…"):
-                state.scan_result = read_package(data)
+                state.scan_result = read_package(data, box)
                 state.query = state.scan_result[1]
     if "scan_result" not in state:
         return False
-    transcript, _, hint = state.scan_result
+    transcript, code, hint = state.scan_result
     if hint:
         st.warning(hint)
+    elif transcript and not code:
+        st.caption("Compare the text with your strip, then choose or type the printed medicine name below.")
     if transcript:
-        with st.expander("Text read from the photo"):
+        with st.expander("Text read from the photo", expanded=not code and not hint):
             st.text(transcript)
         st.selectbox("Use a line from the photo", list(dict.fromkeys(transcript.splitlines())),
                      index=None, placeholder="Choose a printed name or edit it below",

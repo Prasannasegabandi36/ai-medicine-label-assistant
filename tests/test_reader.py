@@ -11,7 +11,7 @@ from streamlit.testing.v1 import AppTest
 from review_dashboard import practice_image
 from utils.ai_summary import validated_index, select_use_excerpt
 from utils.drug_api import fetch_label, product_details, search_products
-from utils.ocr_utils import read_package
+from utils.ocr_utils import open_package_photo, original_box, read_package
 from utils.report import create_text_report
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +19,21 @@ SAMPLE = json.loads((ROOT / "samples/ibuprofen.json").read_text())
 
 
 class GuardrailTests(unittest.TestCase):
+    def test_crop_uses_upright_original_coordinates(self):
+        image = Image.new("RGB", (1600, 800), "white")
+        exif = image.getexif()
+        exif[274] = 6
+        out = BytesIO()
+        image.save(out, "JPEG", exif=exif)
+        upright = open_package_photo(out.getvalue())
+        self.assertEqual(upright.size, (800, 1600))
+        rect = {"left": 32, "top": 160, "width": 160, "height": 32}
+        box = original_box(rect, (320, 640), upright.size)
+        self.assertEqual(box, (80, 400, 480, 480))
+        with patch("pytesseract.image_to_data", return_value={"text": []}) as ocr:
+            read_package(out.getvalue(), box)
+        self.assertEqual(ocr.call_args.args[0].size, (400, 80))
+
     def test_incomplete_strength_is_ineligible(self):
         record = {"brand_name": "Example", "dosage_form": "Tablet", "product_ndc": "12345-123",
                   "active_ingredients": [{"name": "Example"}]}
@@ -77,6 +92,22 @@ class ReaderFlowTests(unittest.TestCase):
 
     def button(self, name):
         return next(w for w in self.app.button if w.label == name)
+
+    @patch("streamlit_cropper.st_cropper")
+    def test_moving_crop_requires_a_fresh_scan(self, cropper):
+        image = practice_image(SAMPLE["product"])
+        self.app.file_uploader[0].upload("package.png", image, "image/png").run()
+        cropper.return_value = {"left": 0, "top": 0, "width": 360, "height": 200}
+        self.app.checkbox[0].check().run()
+        with patch("utils.ocr_utils.read_package", return_value=("NDC 12345-123", "12345-123", "")) as ocr:
+            self.button("Read package text").click().run()
+            self.assertIsNotNone(ocr.call_args.args[1])
+        self.assertEqual(self.app.text_input(key="query").value, "12345-123")
+        cropper.return_value = {"left": 20, "top": 0, "width": 340, "height": 200}
+        self.app.run()
+        self.assertNotIn("scan_result", self.app.session_state)
+        self.assertIsNotNone(self.button("Read package text"))
+        self.assertNotIn("query", self.app.session_state)
 
     def open_product(self):
         self.app.checkbox(key="confirmed").check().run()
