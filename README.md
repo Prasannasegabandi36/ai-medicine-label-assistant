@@ -2,7 +2,7 @@
 
 A Streamlit reader for printed medicine packages. Upload a photo, use a camera or search by name or hyphenated US NDC. Choose the matching strength, form and labeler, then confirm the package to open its US label. Products sold outside the US may be absent. Two illustrated practice packages use bundled public label snapshots and work offline.
 
-For small print, turn on **Select the label area** after uploading or taking a photo. Move and resize the box around the medicine name and strength, then click **Read package text**. Compare the recognized words with the strip before choosing a search term.
+Upload the whole strip or take a photo. RapidOCR uses bundled PP-OCRv4 models to find and read printed lines. The app automatically crops a readable strength line and nearby lettering, or the most prominent readable text when a strength is missing. You can view the detected area on the original photo. If detection fails, the app also checks the full photo with Tesseract and offers manual entry. A detected crop is a visual aid and still needs to be checked against the package.
 
 ## Run on Windows
 

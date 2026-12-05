@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 from review_dashboard import practice_image
 from utils.ai_summary import validated_index, select_use_excerpt
 from utils.drug_api import fetch_label, product_details, search_products
+from utils.auto_crop import detect_label_area
 from utils.ocr_utils import open_package_photo, original_box, read_package
 from utils.report import create_text_report
 
@@ -33,6 +34,37 @@ class GuardrailTests(unittest.TestCase):
         with patch("pytesseract.image_to_data", return_value={"text": []}) as ocr:
             read_package(out.getvalue(), box)
         self.assertEqual(ocr.call_args.args[0].size, (400, 80))
+
+    @patch("utils.auto_crop._engine")
+    def test_detected_box_follows_the_print(self, engine):
+        def row(x, y, w, h, text, score=0.98):
+            return ([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], text, score)
+
+        image = Image.new("RGB", (600, 400))
+        for x, y in [(30, 20), (405, 275)]:
+            engine.return_value.return_value = ([
+                row(x, y, 80, 16, "Example"), row(x, y + 18, 100, 16, "Tablets 10 mg"),
+                row(0, 0, 200, 40, "500 mg", 0.4)], None)
+            box, lines, _ = detect_label_area(image)
+            self.assertEqual(lines, ("Example", "Tablets 10 mg"))
+            self.assertLessEqual(box[0], x)
+            self.assertLessEqual(box[1], y)
+            self.assertGreaterEqual(box[2], x + 100)
+            self.assertGreaterEqual(box[3], y + 34)
+
+    @patch("utils.auto_crop._engine")
+    def test_sideways_detection_maps_back_to_the_photo(self, engine):
+        # In the clockwise search image, the text starts at x=50 and y=100.
+        points = [[50, 100], [150, 100], [150, 120], [50, 120]]
+        engine.return_value.side_effect = [(None, None), ([(points, "Example 10 mg", 0.99)], None)]
+        crop, lines, _ = detect_label_area(Image.new("RGB", (400, 300)))
+        self.assertEqual(crop, (98, 148, 122, 252))
+        self.assertEqual(lines, ("Example 10 mg",))
+
+    @patch("utils.auto_crop._engine")
+    def test_unreadable_photo_has_no_automatic_crop(self, engine):
+        engine.return_value.return_value = (None, None)
+        self.assertEqual(detect_label_area(Image.new("RGB", (200, 300))), (None, (), ()))
 
     def test_incomplete_strength_is_ineligible(self):
         record = {"brand_name": "Example", "dosage_form": "Tablet", "product_ndc": "12345-123",
@@ -93,21 +125,17 @@ class ReaderFlowTests(unittest.TestCase):
     def button(self, name):
         return next(w for w in self.app.button if w.label == name)
 
-    @patch("streamlit_cropper.st_cropper")
-    def test_moving_crop_requires_a_fresh_scan(self, cropper):
+    @patch("utils.ocr_utils.scan_photo")
+    def test_upload_scans_once_and_shows_the_detected_crop(self, scan):
+        scan.return_value = ("", "", "", (10, 10, 300, 100), ("Example", "Tablets 10 mg"))
         image = practice_image(SAMPLE["product"])
         self.app.file_uploader[0].upload("package.png", image, "image/png").run()
-        cropper.return_value = {"left": 0, "top": 0, "width": 360, "height": 200}
-        self.app.checkbox[0].check().run()
-        with patch("utils.ocr_utils.read_package", return_value=("NDC 12345-123", "12345-123", "")) as ocr:
-            self.button("Read package text").click().run()
-            self.assertIsNotNone(ocr.call_args.args[1])
-        self.assertEqual(self.app.text_input(key="query").value, "12345-123")
-        cropper.return_value = {"left": 20, "top": 0, "width": 340, "height": 200}
-        self.app.run()
-        self.assertNotIn("scan_result", self.app.session_state)
-        self.assertIsNotNone(self.button("Read package text"))
-        self.assertNotIn("query", self.app.session_state)
+        self.assertEqual(scan.call_count, 1)
+        self.assertFalse(list(self.app.checkbox))
+        self.assertEqual(self.app.text[0].value, "Example\nTablets 10 mg")
+        self.app.selectbox(key="ocr_line").set_value("Example").run()
+        self.assertEqual(self.app.text_input(key="query").value, "Example")
+        self.assertEqual(scan.call_count, 1)
 
     def open_product(self):
         self.app.checkbox(key="confirmed").check().run()
@@ -170,7 +198,6 @@ class ReaderFlowTests(unittest.TestCase):
                                                "warnings": ["Printed warning."]}], 1)]
         image = practice_image(product)
         self.app.file_uploader[0].upload("package.png", image, "image/png").run()
-        self.button("Read package text").click().run()
         self.assertEqual(self.app.text_input(key="query").value, product["code"])
         self.button("Find matching packages").click().run()
         self.open_product()
@@ -179,7 +206,6 @@ class ReaderFlowTests(unittest.TestCase):
         blur.save(out, "PNG")
         self.app.file_uploader[0].set_value(("package.png", out.getvalue(), "image/png")).run()
         self.assertNotIn("label", self.app.session_state)
-        self.button("Read package text").click().run()
         self.assertTrue(any("Retake" in w.value for w in self.app.warning))
         self.assertEqual(self.app.text_input(key="query").value, "")
         self.assertTrue(self.button("Find matching packages").disabled)

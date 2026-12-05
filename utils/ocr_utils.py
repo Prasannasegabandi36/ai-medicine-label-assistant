@@ -5,6 +5,8 @@ import re
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from utils.auto_crop import detect_label_area
+
 
 def open_package_photo(data):
     with Image.open(BytesIO(data)) as original:
@@ -25,7 +27,6 @@ def original_box(rect, preview_size, original_size):
 
 
 def read_package(data, box=None):
-    import pytesseract
     try:
         image = open_package_photo(data)
         if box is not None:
@@ -33,9 +34,19 @@ def read_package(data, box=None):
             if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
                 return "", "", "Select the printed area and try again."
             image = image.crop(box)
-        image.thumbnail((2400, 2400))
-        words = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT, timeout=15)
     except (UnidentifiedImageError, OSError, RuntimeError, ValueError, Image.DecompressionBombError):
+        return "", "", "Could not read this photo. Retake it or enter the printed details below."
+    return _read_image(image)
+
+
+def _read_image(image):
+    import pytesseract
+    try:
+        if max(image.size) > 2400:
+            image = image.copy()
+            image.thumbnail((2400, 2400))
+        words = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT, timeout=15)
+    except (OSError, RuntimeError, ValueError):
         return "", "", "Could not read this photo. Retake it or enter the printed details below."
     lines = {}
     for i, token in enumerate(words["text"]):
@@ -48,5 +59,21 @@ def read_package(data, box=None):
     match = re.search(r"\b(?:NDC\s*[:#-]?\s*)?(\d{4,5}-\d{3,4}(?:-\d{1,2})?)\b", "\n".join(reliable), re.I)
     hint = ""
     if not reliable:
-        hint = "The text is unclear. Select the area around the printed name and strength. Retake the photo or type the details if needed."
+        hint = "The text is unclear. Retake the photo closer to the printed name and strength, or type the details below."
     return text, match.group(1) if match else "", hint
+
+
+def scan_photo(image):
+    """Read the full package for its NDC and automatically crop the detected print."""
+    box, focus_lines, detected_lines = detect_label_area(image)
+    transcript, code, hint = _read_image(image)
+    if box:
+        crop_text, _, crop_hint = _read_image(image.crop(box))
+        # Use Tesseract's spacing only when both readers agree on the characters.
+        expected = "".join("".join(focus_lines).split()).casefold()
+        if not crop_hint and "".join(crop_text.split()).casefold() == expected:
+            focus_lines = tuple(crop_text.splitlines())
+        if hint:
+            transcript = "\n".join(detected_lines)
+        hint = ""
+    return transcript, code, hint, box, focus_lines

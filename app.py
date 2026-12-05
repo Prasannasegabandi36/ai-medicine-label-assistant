@@ -6,12 +6,12 @@ from pathlib import Path
 import pandas as pd
 import requests
 import streamlit as st
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, UnidentifiedImageError
 
 from review_dashboard import HERO, STYLE, label_text, practice_image, product_card, warning_card
 from utils.ai_summary import select_use_excerpt
 from utils.drug_api import MISSING, fetch_label, search_products
-from utils.ocr_utils import open_package_photo, original_box, read_package
+from utils.ocr_utils import open_package_photo, scan_photo
 from utils.report import create_text_report
 
 st.set_page_config(page_title="AI Medicine Label Assistant", page_icon="💊", layout="centered")
@@ -71,54 +71,54 @@ def scan_image():
     data = file.getvalue() if file else None
     photo_id = sha256(data).hexdigest() if data else None
     identity = ("scan", capture, photo_id)
+    set_input(identity)
     if not data:
-        set_input(identity)
         st.caption("Use a well-lit photo with the name and strength in focus.")
         return False
     if len(data) > 12_000_000:
-        set_input(identity)
         st.warning("Choose a photo smaller than 12 MB, or crop it around the package.")
         return False
     try:
-        preview = open_package_photo(data)
+        photo = open_package_photo(data)
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
-        set_input(identity)
         st.warning("Could not open this photo. Try a smaller JPG or PNG, or choose Type a name.")
         return False
 
-    size = preview.size
-    preview.thumbnail((640, 640))
-    box = None
-    if st.checkbox("Select the label area", key=f"crop_{capture}_{photo_id}"):
-        from streamlit_cropper import st_cropper
+    if "scan_result" not in state:
+        with st.spinner("Finding and reading the printed label…"):
+            state.scan_result = scan_photo(photo)
+            state.query = state.scan_result[1]
 
-        st.caption("Move the box over the printed name and strength. Drag its corners to fit both lines.")
-        rect = st_cropper(preview, return_type="box", box_color="#17674f", should_resize_image=False,
-                          key=f"label_box_{capture}_{photo_id}")
-        box = original_box(rect, preview.size, size)
+    transcript, code, hint, box, focus_lines = state.scan_result
+    if box:
+        crop = photo.crop(box)
+        crop.thumbnail((780, 380))
+        st.image(crop, caption="Automatically detected label area", width=min(480, crop.width * 2))
+        st.text("\n".join(focus_lines))
+        st.caption("Compare the detected words and strength with the original package.")
+        with st.expander("Show where the app found the text"):
+            preview = photo.copy()
+            preview.thumbnail((640, 640))
+            sx, sy = preview.width / photo.width, preview.height / photo.height
+            l, t, r, b = box
+            ImageDraw.Draw(preview).rectangle((int(l * sx), int(t * sy), int(r * sx), int(b * sy)),
+                                              outline="#19845a", width=3)
+            st.image(preview, caption="Detected area on your photo")
+
     elif capture == "Upload photo":
-        st.image(preview, caption="Your package", width=min(340, preview.width))
+        photo.thumbnail((640, 640))
+        st.image(photo, caption="Your package", width=min(340, photo.width))
 
-    set_input((*identity, box))
-    if box is not None and (box[2] <= box[0] or box[3] <= box[1]):
-        st.info("Enlarge the box to include the printed name and strength.")
-        return False
-    if "scan_result" not in state:
-        if st.button("Read package text", type="primary"):
-            with st.spinner("Reading the print…"):
-                state.scan_result = read_package(data, box)
-                state.query = state.scan_result[1]
-    if "scan_result" not in state:
-        return False
-    transcript, code, hint = state.scan_result
     if hint:
         st.warning(hint)
-    elif transcript and not code:
-        st.caption("Compare the text with your strip, then choose or type the printed medicine name below.")
+    elif not box:
+        st.caption("Using text from the full photo. Check the printed name and strength.")
     if transcript:
-        with st.expander("Text read from the photo", expanded=not code and not hint):
+        with st.expander("Text read from the photo", expanded=not box and not code and not hint):
             st.text(transcript)
-        st.selectbox("Use a line from the photo", list(dict.fromkeys(transcript.splitlines())),
+    options = list(dict.fromkeys([*focus_lines, *transcript.splitlines()]))
+    if options:
+        st.selectbox("Use a line from the photo", options,
                      index=None, placeholder="Choose a printed name or edit it below",
                      key="ocr_line", on_change=copy_line)
     return True
